@@ -11,6 +11,7 @@ to sec.gov, Yahoo Finance, or search engines).
 Usage:
     python scripts/run_challenge.py 1   # Challenge 1: Microsoft company profile
     python scripts/run_challenge.py 2   # Challenge 2: Apple earnings analysis
+    python scripts/run_challenge.py 5   # Challenge 5: Palantir contradictory data
     python scripts/run_challenge.py 7   # Challenge 7: sector themes from memory
                                          #   (run 1 and/or 2 first -- this is
                                          #   the Day 6 memory test: it only
@@ -54,6 +55,16 @@ CHALLENGES = {
         ),
         "output_file": "results/challenge_2.md",
     },
+    "5": {
+        "query": (
+            "Research Palantir Technologies. Note: Recent news reports "
+            "suggest the company is struggling, but their financial "
+            "statements show strong growth. Investigate and explain the "
+            "apparent contradiction, cross-referencing sentiment and "
+            "financial data."
+        ),
+        "output_file": "results/challenge_5.md",
+    },
     "7": {
         "query": (
             "Based on the companies you've already researched, what "
@@ -87,6 +98,24 @@ def format_result_as_markdown(challenge_number: str, result, run_id: str) -> str
         "",
         result.final_answer or "*(no final answer produced)*",
         "",
+    ]
+
+    # Day 8: surface the synthesis engine's own conflict resolution and
+    # hypotheses, independent of whatever the LLM's own final answer says
+    # -- this is a programmatic cross-check on the same underlying facts.
+    if result.synthesis is not None:
+        lines += [
+            "## Synthesis Engine Output",
+            "",
+            (
+                f"*{len(result.synthesis.conflicts)} conflict(s) detected and resolved "
+                f"across {len(result.synthesis.resolved_facts)} extracted fact(s).*"
+            ),
+            "",
+            result.synthesis.markdown or "*(no notable conflicts or hypotheses)*",
+        ]
+
+    lines += [
         "## Run Metadata",
         "",
         f"- Tool calls made: {result.tool_calls_made}",

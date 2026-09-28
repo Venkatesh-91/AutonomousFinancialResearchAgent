@@ -30,6 +30,7 @@ from agent.prompts import build_planning_prompt, build_replan_prompt, build_syst
 from config.settings import settings
 from memory.context_manager import ContextManager
 from memory.episodic import EpisodicMemory
+from synthesis.engine import SynthesisEngine, SynthesisResult
 from tools.tool_registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,7 @@ class AgentRunResult:
     replan_cycles_used: int
     termination_reason: str
     token_usage: Dict[str, Any]
+    synthesis: Optional[SynthesisResult] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -75,6 +77,7 @@ class AgentRunResult:
             "replan_cycles_used": self.replan_cycles_used,
             "termination_reason": self.termination_reason,
             "token_usage": self.token_usage,
+            "synthesis": self.synthesis.to_dict() if self.synthesis else None,
         }
 
 
@@ -88,6 +91,13 @@ class ResearchAgent:
     memory/episodic.py. This is optional so tests and quick scripts can
     construct a ResearchAgent without standing up a SQLite file, but
     scripts/run_challenge.py always provides one so real runs are logged.
+
+    `synthesis_engine`, if provided (or defaulted -- it always is unless
+    explicitly disabled), runs over the completed trace after every run,
+    resolving conflicting facts across tool calls and attaching the result
+    as `AgentRunResult.synthesis` (see synthesis/engine.py). Extraction is
+    best-effort: a run with no facts synthesis recognizes still completes
+    normally with an empty synthesis result, never an error.
     """
 
     def __init__(
@@ -96,11 +106,15 @@ class ResearchAgent:
         tool_registry: ToolRegistry,
         episodic_memory: Optional[EpisodicMemory] = None,
         context_manager: Optional[ContextManager] = None,
+        synthesis_engine: Optional[SynthesisEngine] = None,
+        enable_synthesis: bool = True,
     ) -> None:
         self.llm_client = llm_client
         self.tool_registry = tool_registry
         self.episodic_memory = episodic_memory
         self.context_manager = context_manager or ContextManager()
+        self.synthesis_engine = synthesis_engine or SynthesisEngine()
+        self.enable_synthesis = enable_synthesis
         self.system_prompt = build_system_prompt()
 
     # ------------------------------------------------------------------ #
@@ -348,6 +362,17 @@ class ResearchAgent:
 
         trace.append(TraceStep("final_answer", {"text": final_answer}))
 
+        # Day 8: synthesize the trace's tool-call results into resolved
+        # facts, flagged conflicts, and testable hypotheses (see
+        # synthesis/engine.py). Best-effort -- a synthesis failure should
+        # never take down an otherwise-successful research run.
+        synthesis_result = None
+        if self.enable_synthesis:
+            try:
+                synthesis_result = self.synthesis_engine.synthesize_from_trace(trace)
+            except Exception:  # noqa: BLE001
+                logger.exception("Synthesis failed for this run (run result is unaffected).")
+
         result = AgentRunResult(
             query=query,
             plan=plan,
@@ -357,6 +382,7 @@ class ResearchAgent:
             replan_cycles_used=replan_cycles_used,
             termination_reason=stop_reason,
             token_usage=self.llm_client.get_usage_summary(),
+            synthesis=synthesis_result,
         )
 
         # Radical-transparency logging (architecture_specification.md
