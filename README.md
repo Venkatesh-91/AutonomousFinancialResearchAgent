@@ -14,8 +14,8 @@ for the full design rationale.
 
 **1. Clone and enter the repo**
 ```bash
-git clone https://github.com/Venkatesh-91/Project1A-V-AutonomousFinancialResearchAgent.git
-cd Project1A-V-AutonomousFinancialResearchAgent
+git clone https://github.com/Venkatesh-91/AutonomousFinancialResearchAgent.git
+cd AutonomousFinancialResearchAgent
 ```
 
 **2. Create a virtual environment**
@@ -83,6 +83,28 @@ three-layer memory (short-term context trimming / episodic SQLite /
 long-term Chroma vector store), and a source-tier-weighted synthesis
 engine. Full rationale in `docs/architecture_specification_final.md`.
 
+## Testing
+
+The project includes an automated test suite covering the agent core, tool integrations, memory system, synthesis engine, and tool registry.
+
+**Latest verified test results:**
+
+| Metric | Result |
+|---|---:|
+| Total tests | 85 |
+| Passed | 85 |
+| Failed | 0 |
+| Execution time | 18.40 seconds |
+| Python version | 3.13.6 |
+
+Run the test suite locally:
+
+```bash
+python -m pytest tests/ -v
+```
+
+All 85 tests passed locally. Eight ChromaDB deprecation warnings were reported.
+
 ## LLM provider
 
 This project uses **Groq** (free tier, no billing required) as its
@@ -102,8 +124,8 @@ most reliable no-cost option.
 | 4 | Core agent loop | Done |
 | 5 | Real API integrations (SEC EDGAR, Yahoo Finance, DuckDuckGo search/news) | Done |
 | 6 | Memory system (episodic SQLite + long-term Chroma vector + short-term context management) | Done |
-| 7 | Remaining tool integrations | Pending |
-| 8 | Synthesis engine | Pending |
+| 7 | Remaining tool integrations | Done |
+| 8 | Synthesis engine | Done |
 | 9 | Error handling + graceful degradation | Pending |
 | 10 | Query disambiguation | Pending |
 | 11 | Evaluation framework | Pending |
