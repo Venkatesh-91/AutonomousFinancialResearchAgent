@@ -1,4 +1,4 @@
-"""
+﻿"""
 tool_registry.py
 
 Central tool registry for the Autonomous Financial Research Agent.
@@ -258,7 +258,13 @@ class ToolRegistry:
     # ------------------------------------------------------------------ #
     # Dispatch
     # ------------------------------------------------------------------ #
-    def dispatch(self, tool_name: str, **arguments: Any) -> ToolResult:
+    def dispatch(
+        self,
+        tool_name: str,
+        *,
+        skip_primary: bool = False,
+        **arguments: Any,
+    ) -> ToolResult:
         """
         Validate and execute a tool call, walking the fallback chain on
         failure. Every attempt (success or failure, primary or fallback) is
@@ -272,7 +278,21 @@ class ToolRegistry:
 
         arguments = self.validate_arguments(tool_name, arguments)
 
-        node: Optional[RegisteredTool] = tool
+        node: Optional[RegisteredTool] = (
+            tool.fallback if skip_primary else tool
+        )
+
+        if node is None:
+            return ToolResult(
+                success=False,
+                data=None,
+                source_name=tool_name,
+                source_tier=5,
+                retrieved_at=datetime.now(timezone.utc).isoformat(),
+                fallback_used=False,
+                error=f"No fallback is registered for tool '{tool_name}'.",
+            )
+
         attempt = 0
         last_result: Optional[ToolResult] = None
 
@@ -282,7 +302,7 @@ class ToolRegistry:
             try:
                 result = node.implementation(**arguments)
                 result.latency_ms = round((time.perf_counter() - start) * 1000, 2)
-                result.fallback_used = attempt > 1
+                result.fallback_used = skip_primary or attempt > 1
             except Exception as exc:  # noqa: BLE001 -- a failing tool must
                 # never crash the whole agent run; capture it as a failed
                 # ToolResult instead so the fallback chain (or graceful
@@ -293,7 +313,7 @@ class ToolRegistry:
                     source_name=node.name,
                     source_tier=5,
                     retrieved_at=datetime.now(timezone.utc).isoformat(),
-                    fallback_used=attempt > 1,
+                    fallback_used=skip_primary or attempt > 1,
                     error=str(exc),
                     latency_ms=round((time.perf_counter() - start) * 1000, 2),
                 )
@@ -410,3 +430,5 @@ def build_default_registry() -> ToolRegistry:
         registry.register(tool_name, schema, module.run)
 
     return registry
+
+

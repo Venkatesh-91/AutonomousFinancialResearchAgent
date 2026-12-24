@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from agent.llm_client import LLMClient
+from agent.error_handler import ErrorHandler
+from agent.circuit_breaker import CircuitBreaker
 from agent.parser import ParsedResponse, parse_json_from_text, parse_response
 from agent.prompts import build_planning_prompt, build_replan_prompt, build_system_prompt
 from config.settings import settings
@@ -108,6 +110,8 @@ class ResearchAgent:
         context_manager: Optional[ContextManager] = None,
         synthesis_engine: Optional[SynthesisEngine] = None,
         enable_synthesis: bool = True,
+        error_handler: Optional[ErrorHandler] = None,
+        circuit_breaker: Optional[CircuitBreaker] = None,
     ) -> None:
         self.llm_client = llm_client
         self.tool_registry = tool_registry
@@ -115,6 +119,8 @@ class ResearchAgent:
         self.context_manager = context_manager or ContextManager()
         self.synthesis_engine = synthesis_engine or SynthesisEngine()
         self.enable_synthesis = enable_synthesis
+        self.error_handler = error_handler or ErrorHandler()
+        self.circuit_breaker = circuit_breaker or CircuitBreaker()
         self.system_prompt = build_system_prompt()
 
     # ------------------------------------------------------------------ #
@@ -201,7 +207,75 @@ class ResearchAgent:
             for call in parsed.tool_calls:
                 if tool_calls_made >= max_tool_calls:
                     break
-                result = self.tool_registry.dispatch(call.name, **call.args)
+                skip_primary = not self.circuit_breaker.can_call(call.name)
+
+                call_log_before = len(self.tool_registry.get_call_log())
+                result = self.tool_registry.dispatch(
+                    call.name,
+                    skip_primary=skip_primary,
+                    **call.args,
+                )
+                call_log_after = self.tool_registry.get_call_log()
+                new_attempts = call_log_after[call_log_before:]
+
+                if skip_primary:
+                    event = self.error_handler.handle_tool_failure(
+                        tool_name=call.name,
+                        error_message=(
+                            f"Circuit breaker is OPEN for '{call.name}'. "
+                            "Primary execution was skipped."
+                        ),
+                        args=call.args,
+                        fallback_available=bool(new_attempts),
+                    )
+                    if result.success and result.fallback_used:
+                        self.error_handler.mark_recovered(event)
+
+                else:
+                    primary_attempt = next(
+                        (
+                            attempt for attempt in new_attempts
+                            if attempt["tool_name"] == call.name
+                        ),
+                        None,
+                    )
+
+                    primary_failed = (
+                        primary_attempt is not None
+                        and not primary_attempt["result"]["success"]
+                    )
+
+                    if primary_failed:
+                        primary_error = (
+                            primary_attempt["result"].get("error")
+                            or "Primary tool failed."
+                        )
+                        event = self.error_handler.handle_tool_failure(
+                            tool_name=call.name,
+                            error_message=primary_error,
+                            args=call.args,
+                            fallback_available=True,
+                        )
+                        self.circuit_breaker.record_failure(call.name)
+
+                        if result.success and result.fallback_used:
+                            self.error_handler.mark_recovered(event)
+
+                    elif result.success:
+                        self.circuit_breaker.record_success(call.name)
+
+                    else:
+                        error_message = (
+                            result.error or "Tool and fallback chain failed."
+                        )
+                        self.error_handler.handle_tool_failure(
+                            tool_name=call.name,
+                            error_message=error_message,
+                            args=call.args,
+                            fallback_available=False,
+                        )
+                        self.circuit_breaker.record_failure(call.name)
+
                 tool_calls_made += 1
 
                 trace.append(

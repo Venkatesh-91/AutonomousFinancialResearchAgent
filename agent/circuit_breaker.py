@@ -52,6 +52,7 @@ class BreakerStatus:
     failure_count: int
     last_failure_time: float    # monotonic
     success_count: int          # successes since last reset
+    probe_in_flight: bool = False
 
 
 class CircuitBreaker:
@@ -96,6 +97,7 @@ class CircuitBreaker:
             if time.monotonic() - status.last_failure_time >= self._cooldown:
                 status.state = BreakerState.HALF_OPEN
                 status.success_count = 0
+                status.probe_in_flight = False
                 logger.info(
                     "CircuitBreaker: '%s' OPEN→HALF_OPEN (cooldown expired).", tool_name
                 )
@@ -120,6 +122,11 @@ class CircuitBreaker:
                 self._breakers[tool_name].failure_count,
             )
             return False
+        if state == BreakerState.HALF_OPEN:
+            status = self._breakers[tool_name]
+            if status.probe_in_flight:
+                return False
+            status.probe_in_flight = True
         return True
 
     def record_success(self, tool_name: str) -> None:
@@ -128,6 +135,7 @@ class CircuitBreaker:
         state = self._effective_state(tool_name)
 
         if state == BreakerState.HALF_OPEN:
+            status.probe_in_flight = False
             status.success_count += 1
             if status.success_count >= self._probe_success_count:
                 status.state = BreakerState.CLOSED
@@ -136,14 +144,15 @@ class CircuitBreaker:
                     "CircuitBreaker: '%s' HALF_OPEN→CLOSED (probe succeeded).", tool_name
                 )
         elif state == BreakerState.CLOSED:
-            # Reset failure count on success to prevent old failures from accumulating
-            status.failure_count = max(0, status.failure_count - 1)
+            # A success breaks the consecutive-failure sequence.
+            status.failure_count = 0
 
     def record_failure(self, tool_name: str) -> None:
         """Call this after a failed tool invocation."""
         status = self._get_or_create(tool_name)
         status.failure_count += 1
         status.last_failure_time = time.monotonic()
+        status.probe_in_flight = False
 
         state = self._effective_state(tool_name)
         if state in (BreakerState.CLOSED, BreakerState.HALF_OPEN):
