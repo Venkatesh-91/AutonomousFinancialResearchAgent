@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from agent.llm_client import LLMClient
+from agent.llm_client import LLMClient, LLMCallFailedError
 from agent.error_handler import ErrorHandler
 from agent.circuit_breaker import CircuitBreaker
 from agent.parser import ParsedResponse, parse_json_from_text, parse_response
@@ -128,21 +128,41 @@ class ResearchAgent:
     # ------------------------------------------------------------------ #
     def _make_plan(self, query: str) -> List[str]:
         """
-        Ask the LLM to decompose the query into sub-tasks before any tool
-        calls are made. Falls back to a single-item plan (the original
-        query, verbatim) if the LLM's response can't be parsed as a JSON
-        list -- a formatting slip here should degrade gracefully, not
-        crash the whole run (per the graceful-degradation principle in
-        architecture_specification.md Section A4).
+        Decompose the query into sub-tasks.
+        Falls back to the original query if planning fails.
         """
-        response = self.llm_client.call(
-            messages=[{"role": "user", "content": build_planning_prompt(query)}],
-            system=self.system_prompt,
-        )
+        try:
+            response = self.llm_client.call(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": build_planning_prompt(query),
+                    }
+                ],
+                system=self.system_prompt,
+            )
+        except LLMCallFailedError as exc:
+            logger.error("LLM planning failed: %s", exc)
+
+            self.error_handler.handle_tool_failure(
+                tool_name="llm_planning",
+                error_message=str(exc),
+                fallback_available=False,
+            )
+
+            logger.warning(
+                "Using the original query as a single-task plan."
+            )
+            return [query]
+
         parsed = parse_response(response)
         plan = parse_json_from_text(parsed.text)
 
-        if isinstance(plan, list) and all(isinstance(item, str) for item in plan) and plan:
+        if (
+            isinstance(plan, list)
+            and all(isinstance(item, str) for item in plan)
+            and plan
+        ):
             return plan
 
         logger.warning(
@@ -150,6 +170,7 @@ class ResearchAgent:
             "falling back to a single-task plan. Raw text: %r",
             parsed.text,
         )
+
         return [query]
 
     # ------------------------------------------------------------------ #
@@ -186,11 +207,31 @@ class ResearchAgent:
 
             self.context_manager.trim_conversation_if_needed(conversation)
 
-            response = self.llm_client.call(
-                messages=conversation,
-                system=self.system_prompt,
-                tool_schemas=tool_defs,
-            )
+            try:
+                response = self.llm_client.call(
+                    messages=conversation,
+                    system=self.system_prompt,
+                    tool_schemas=tool_defs,
+                )
+            except LLMCallFailedError as exc:
+                logger.error("LLM execution failed: %s", exc)
+                self.error_handler.handle_tool_failure(
+                    tool_name="llm_execution",
+                    error_message=str(exc),
+                    fallback_available=False,
+                )
+                trace.append(
+                    TraceStep(
+                        "llm_error",
+                        {"stage": "execution", "error": str(exc)},
+                    )
+                )
+                return (
+                    ParsedResponse(text=None),
+                    tool_calls_made,
+                    "llm_failure",
+                )
+
             parsed = parse_response(response)
 
             trace.append(TraceStep("reasoning", {"text": parsed.text}))
@@ -306,22 +347,54 @@ class ResearchAgent:
     # ------------------------------------------------------------------ #
     # Step 3: Bounded re-planning checkpoint
     # ------------------------------------------------------------------ #
-    def _replan_checkpoint(self, conversation: List[Dict[str, Any]], trace: List[TraceStep]) -> bool:
+    def _replan_checkpoint(
+        self,
+        conversation: List[Dict[str, Any]],
+        trace: List[TraceStep],
+    ) -> bool:
         """
-        Ask the LLM whether more research is needed. Returns True if the
-        loop should continue (more sub-tasks were added to the
-        conversation), False if research is judged complete.
+        Ask the LLM whether additional research is required.
+        Gracefully stops replanning if the LLM is unavailable.
         """
         self.context_manager.trim_conversation_if_needed(conversation)
+        try:
+            response = self.llm_client.call(
+                messages=conversation + [
+                    {
+                        "role": "user",
+                        "content": build_replan_prompt(),
+                    }
+                ],
+                system=self.system_prompt,
+            )
 
-        response = self.llm_client.call(
-            messages=conversation + [{"role": "user", "content": build_replan_prompt()}],
-            system=self.system_prompt,
-        )
+        except LLMCallFailedError as exc:
+            logger.error("LLM replanning failed: %s", exc)
+
+            self.error_handler.handle_tool_failure(
+                tool_name="llm_replanning",
+                error_message=str(exc),
+                fallback_available=False,
+            )
+
+            trace.append(
+                TraceStep(
+                    "llm_error",
+                    {
+                        "stage": "replanning",
+                        "error": str(exc),
+                    },
+                )
+            )
+
+            return False
+
         parsed = parse_response(response)
         decision = parse_json_from_text(parsed.text) or {}
 
-        needs_more = bool(decision.get("needs_more_research", False))
+        needs_more = bool(
+            decision.get("needs_more_research", False)
+        )
         additional_tasks = decision.get("additional_tasks", []) or []
 
         trace.append(
@@ -336,13 +409,20 @@ class ResearchAgent:
         )
 
         if needs_more and additional_tasks:
-            task_text = "\n".join(f"- {t}" for t in additional_tasks)
+            task_text = "\n".join(
+                f"- {task}" for task in additional_tasks
+            )
+
             conversation.append(
                 {
                     "role": "user",
-                    "content": f"Continue researching. Additional tasks identified:\n{task_text}",
+                    "content": (
+                        "Continue researching. Additional tasks identified:\n"
+                        f"{task_text}"
+                    ),
                 }
             )
+
             return True
 
         return False
@@ -401,10 +481,22 @@ class ResearchAgent:
             while replan_cycles_used < max_replan_cycles:
                 if tool_calls_made >= max_tool_calls or time.monotonic() >= deadline:
                     break
-                should_continue = self._replan_checkpoint(conversation, trace)
+                should_continue = self._replan_checkpoint(
+                    conversation,
+                    trace,
+                )
                 replan_cycles_used += 1
+
                 if not should_continue:
+                    if (
+                        trace
+                        and trace[-1].step_type == "llm_error"
+                        and trace[-1].detail.get("stage") == "replanning"
+                    ):
+                        stop_reason = "llm_failure"
+
                     break
+
                 final_parsed, tool_calls_made, stop_reason = self._execute(
                     conversation, trace, tool_calls_made, max_tool_calls, deadline
                 )
@@ -412,27 +504,62 @@ class ResearchAgent:
         # --- Final answer -------------------------------------------------- #
         final_answer = final_parsed.text
         if final_answer is None:
-            # The loop terminated on a limit rather than a natural stop --
-            # ask once more, with tools disabled, to force a text summary
-            # of whatever was gathered rather than returning nothing. This
-            # is the "graceful degradation" path: partial results, clearly
-            # produced, beats no output at all.
-            wrap_up = self.llm_client.call(
-                messages=conversation
-                + [
-                    {
-                        "role": "user",
-                        "content": (
-                            "Research must stop here due to a resource limit. "
-                            "Summarize your findings so far as clearly as "
-                            "possible, and explicitly note what could not be "
-                            "completed."
-                        ),
-                    }
-                ],
-                system=self.system_prompt,
-            )
-            final_answer = parse_response(wrap_up).text
+            # If the execution LLM already failed, do not make another LLM
+            # request that is likely to fail for the same reason.
+            if stop_reason == "llm_failure":
+                final_answer = (
+                    "Research was interrupted because the language model "
+                    "became unavailable. Any findings collected before the "
+                    "failure are preserved in the research trace, but a "
+                    "complete summary could not be generated."
+                )
+            else:
+                # For resource-limit termination, make one best-effort call
+                # to summarize the findings gathered so far.
+                try:
+                    wrap_up = self.llm_client.call(
+                        messages=conversation
+                        + [
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Research must stop here due to a resource limit. "
+                                    "Summarize your findings so far as clearly as "
+                                    "possible, and explicitly note what could not be "
+                                    "completed."
+                                ),
+                            }
+                        ],
+                        system=self.system_prompt,
+                    )
+                    final_answer = parse_response(wrap_up).text
+                except LLMCallFailedError as exc:
+                    logger.error("LLM final wrap-up failed: %s", exc)
+                    self.error_handler.handle_tool_failure(
+                        tool_name="llm_final_wrap_up",
+                        error_message=str(exc),
+                        fallback_available=False,
+                    )
+                    trace.append(
+                        TraceStep(
+                            "llm_error",
+                            {"stage": "final_wrap_up", "error": str(exc)},
+                        )
+                    )
+                    final_answer = (
+                        "Research reached a resource limit, and the language "
+                        "model was unable to generate a final summary. Any "
+                        "findings collected so far are preserved in the "
+                        "research trace."
+                    )
+
+            # A successful wrap-up response can still contain no text.
+            if final_answer is None:
+                final_answer = (
+                    "The research run ended without a generated summary. "
+                    "Any findings collected so far are preserved in the "
+                    "research trace."
+                )
 
         trace.append(TraceStep("final_answer", {"text": final_answer}))
 

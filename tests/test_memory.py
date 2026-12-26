@@ -33,6 +33,7 @@ from memory.vector_store import VectorStore
 # embedding), so tests here check storage/retrieval MECHANICS, not
 # semantic search QUALITY.
 # ---------------------------------------------------------------------- #
+
 class _DeterministicTestEmbeddingFunction(EmbeddingFunction):
     def __init__(self) -> None:
         pass
@@ -47,6 +48,12 @@ class _DeterministicTestEmbeddingFunction(EmbeddingFunction):
     @staticmethod
     def name() -> str:
         return "deterministic_test_embedding_function"
+
+    def get_config(self) -> dict:
+        return {}
+    @staticmethod
+    def build_from_config(config: dict):
+        return _DeterministicTestEmbeddingFunction()
 
 
 # ---------------------------------------------------------------------- #

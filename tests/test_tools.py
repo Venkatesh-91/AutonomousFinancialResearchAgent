@@ -13,7 +13,7 @@ in CI without any secrets configured.
 """
 
 import pytest
-
+import time
 from tools.tool_registry import (
     ToolNotFoundError,
     ToolRegistry,
@@ -319,3 +319,192 @@ def test_validate_arguments_rejects_null_for_non_nullable_field(working_registry
     -- only fields the schema explicitly marks nullable tolerate null."""
     with pytest.raises(ToolValidationError, match="does not allow null"):
         working_registry.validate_arguments("sample_tool", {"ticker": None})
+
+# ---------------------------------------------------------------------- #
+# Tool timeout and fallback tests
+# ---------------------------------------------------------------------- #
+
+def test_dispatch_times_out_slow_tool(sample_schema):
+    def slow_tool(**kwargs):
+        time.sleep(0.5)
+        return ToolResult(
+            success=True,
+            data={"source": "slow"},
+            source_name="slow_tool",
+            source_tier=1,
+            retrieved_at="2025-01-01T00:00:00+00:00",
+        )
+
+    registry = ToolRegistry(timeout_seconds=0.1)
+    registry.register("slow_tool", sample_schema, slow_tool)
+
+    result = registry.dispatch("slow_tool", ticker="AAPL")
+
+    assert result.success is False
+    assert "timed out" in result.error.lower()
+    assert result.latency_ms >= 100
+
+
+def test_dispatch_falls_back_after_timeout(sample_schema):
+    def slow_primary(**kwargs):
+        time.sleep(0.5)
+        return ToolResult(
+            success=True,
+            data={"source": "primary"},
+            source_name="primary_tool",
+            source_tier=1,
+            retrieved_at="2025-01-01T00:00:00+00:00",
+        )
+
+    def fallback_succeeds(**kwargs):
+        return ToolResult(
+            success=True,
+            data={"source": "fallback"},
+            source_name="fallback_tool",
+            source_tier=3,
+            retrieved_at="2025-01-01T00:00:00+00:00",
+        )
+
+    registry = ToolRegistry(timeout_seconds=0.1)
+    registry.register("primary_tool", sample_schema, slow_primary)
+    registry.register(
+        "fallback_tool",
+        sample_schema,
+        fallback_succeeds,
+        fallback_of="primary_tool",
+    )
+
+    result = registry.dispatch("primary_tool", ticker="AAPL")
+
+    assert result.success is True
+    assert result.fallback_used is True
+    assert result.data["source"] == "fallback"
+
+
+def test_dispatch_logs_timeout_before_fallback(sample_schema):
+    def slow_primary(**kwargs):
+        time.sleep(0.5)
+        raise RuntimeError("late failure")
+
+    def fallback_succeeds(**kwargs):
+        return ToolResult(
+            success=True,
+            data={"source": "fallback"},
+            source_name="fallback_tool",
+            source_tier=3,
+            retrieved_at="2025-01-01T00:00:00+00:00",
+        )
+
+    registry = ToolRegistry(timeout_seconds=0.1)
+    registry.register("primary_tool", sample_schema, slow_primary)
+    registry.register(
+        "fallback_tool",
+        sample_schema,
+        fallback_succeeds,
+        fallback_of="primary_tool",
+    )
+
+    result = registry.dispatch("primary_tool", ticker="AAPL")
+
+    log = registry.get_call_log()
+
+    assert result.success is True
+    assert len(log) == 2
+    assert log[0]["result"]["success"] is False
+    assert "timed out" in log[0]["result"]["error"].lower()
+    assert log[1]["result"]["success"] is True
+
+def test_dispatch_falls_back_after_empty_primary_response(sample_schema):
+    def empty_primary(**kwargs):
+        return ToolResult(
+            success=True,
+            data={},
+            source_name="primary_tool",
+            source_tier=1,
+            retrieved_at="2025-01-01T00:00:00+00:00",
+        )
+
+    def fallback_succeeds(**kwargs):
+        return ToolResult(
+            success=True,
+            data={"source": "fallback"},
+            source_name="fallback_tool",
+            source_tier=3,
+            retrieved_at="2025-01-01T00:00:00+00:00",
+        )
+
+    registry = ToolRegistry()
+    registry.register("primary_tool", sample_schema, empty_primary)
+    registry.register(
+        "fallback_tool",
+        sample_schema,
+        fallback_succeeds,
+        fallback_of="primary_tool",
+    )
+
+    result = registry.dispatch("primary_tool", ticker="AAPL")
+
+    assert result.success is True
+    assert result.fallback_used is True
+    assert result.data == {"source": "fallback"}
+
+    log = registry.get_call_log()
+    assert len(log) == 2
+    assert "empty response" in log[0]["result"]["error"].lower()
+
+
+def test_dispatch_fails_when_all_tools_return_empty(sample_schema):
+    def empty_primary(**kwargs):
+        return ToolResult(
+            success=True,
+            data={},
+            source_name="primary_tool",
+            source_tier=1,
+            retrieved_at="2025-01-01T00:00:00+00:00",
+        )
+
+    def empty_fallback(**kwargs):
+        return ToolResult(
+            success=True,
+            data=[],
+            source_name="fallback_tool",
+            source_tier=3,
+            retrieved_at="2025-01-01T00:00:00+00:00",
+        )
+
+    registry = ToolRegistry()
+    registry.register("primary_tool", sample_schema, empty_primary)
+    registry.register(
+        "fallback_tool",
+        sample_schema,
+        empty_fallback,
+        fallback_of="primary_tool",
+    )
+
+    result = registry.dispatch("primary_tool", ticker="AAPL")
+
+    assert result.success is False
+    assert "empty response" in result.error.lower()
+    assert len(registry.get_call_log()) == 2
+
+
+def test_dispatch_accepts_zero_and_false_responses(sample_schema):
+    for value in (0, False):
+        registry = ToolRegistry()
+
+        def valid_tool(**kwargs):
+            return ToolResult(
+                success=True,
+                data=value,
+                source_name="valid_tool",
+                source_tier=1,
+                retrieved_at="2025-01-01T00:00:00+00:00",
+            )
+
+        registry.register("valid_tool", sample_schema, valid_tool)
+
+        result = registry.dispatch("valid_tool", ticker="AAPL")
+
+        assert result.success is True
+        assert result.data == value
+        assert result.error is None

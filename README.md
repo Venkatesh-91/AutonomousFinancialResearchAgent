@@ -91,10 +91,10 @@ The project includes an automated test suite covering the agent core, tool integ
 
 | Metric | Result |
 |---|---:|
-| Total tests | 85 |
-| Passed | 85 |
+| Total tests | 107 |
+| Passed | 107 |
 | Failed | 0 |
-| Execution time | 18.40 seconds |
+| Execution time | 11.99 seconds |
 | Python version | 3.13.6 |
 
 Run the test suite locally:
@@ -103,7 +103,7 @@ Run the test suite locally:
 python -m pytest tests/ -v
 ```
 
-All 85 tests passed locally. Eight ChromaDB deprecation warnings were reported.
+All 107 tests passed locally with no warnings.
 
 ## LLM provider
 
@@ -126,7 +126,7 @@ most reliable no-cost option.
 | 6 | Memory system (episodic SQLite + long-term Chroma vector + short-term context management) | Done |
 | 7 | Remaining tool integrations | Done |
 | 8 | Synthesis engine | Done |
-| 9 | Error handling + graceful degradation | Pending |
+| 9 | Error handling + graceful degradation | Done |
 | 10 | Query disambiguation | Pending |
 | 11 | Evaluation framework | Pending |
 | 12 | Challenge 8 + stress testing | Pending |
